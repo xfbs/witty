@@ -236,21 +236,33 @@ fn alloc_timer_id() -> u32 {
 pub fn sleep(duration: Duration) -> impl Future<Output = ()> {
     let id = alloc_timer_id();
     let ms = duration.as_millis().min(u32::MAX as u128) as u32;
-    host::timer_set(id, ms);
+    host::timer_once(id, ms);
     TimerFut { id }
 }
 
-/// A repeating timer. Each `tick().await` resolves after `period`.
+/// A repeating timer driven by the host. Each `tick().await` resolves after
+/// `period`. The host fires at fixed wall-clock intervals (no drift). Dropping
+/// the `Interval` stops the host firing.
 pub struct Interval {
-    period: Duration,
+    id: u32,
 }
 
 impl Interval {
     pub fn new(period: Duration) -> Self {
-        Interval { period }
+        let id = alloc_timer_id();
+        let ms = period.as_millis().min(u32::MAX as u128) as u32;
+        host::timer_interval(id, ms);
+        Interval { id }
     }
-    pub async fn tick(&mut self) {
-        sleep(self.period).await;
+
+    pub fn tick(&mut self) -> impl Future<Output = ()> {
+        TimerFut { id: self.id }
+    }
+}
+
+impl Drop for Interval {
+    fn drop(&mut self) {
+        host::timer_clear(self.id);
     }
 }
 

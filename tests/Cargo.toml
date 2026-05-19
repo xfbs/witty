@@ -1,0 +1,12 @@
+[package]
+name = "wim-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+wim-client = { path = "../client" }
+tokio = { workspace = true }

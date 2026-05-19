@@ -9,6 +9,7 @@ path = "src/lib.rs"
 
 [dependencies]
 wasmtime = { workspace = true }
-crossterm = { workspace = true }
 anyhow = { workspace = true }
-ureq = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+futures-util = { workspace = true }

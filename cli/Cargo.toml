@@ -11,3 +11,5 @@ path = "src/main.rs"
 [dependencies]
 wim-client = { path = "../client" }
 anyhow = { workspace = true }
+crossterm = { workspace = true }
+futures-util = { workspace = true }

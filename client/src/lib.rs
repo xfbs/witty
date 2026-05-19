@@ -1,15 +1,9 @@
-use anyhow::{Context, Result};
-use crossterm::{
-    cursor,
-    event::{self, Event as CtEvent, KeyCode, KeyEventKind, KeyModifiers},
-    execute, queue,
-    style::{Color, Print, ResetColor, SetBackgroundColor, SetForegroundColor},
-    terminal::{self, ClearType},
-};
-use std::io::{stdout, Write};
-use std::sync::mpsc;
-use std::thread;
+use std::collections::HashMap;
 use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use wasmtime::{
     component::{Component, Linker, ResourceTable},
     Config, Engine, Store,
@@ -20,100 +14,79 @@ wasmtime::component::bindgen!({
     world: "wim-site",
 });
 
+pub use exports::wim::abi::guest::{FetchResult, KeyEvent, MouseEvent};
+pub use wim::abi::host::{Cell, Header, Request};
+
 use exports::wim::abi::guest as guest_exports;
 use wim::abi::host as host_iface;
-use host_iface::Cell as HostCell;
 
-/// Async results posted from background threads back to the main event loop.
+/// User-facing event the frontend produces.
+#[derive(Debug, Clone)]
+pub enum UserEvent {
+    Key { code: u32, mods: u32 },
+    Resize { width: u16, height: u16 },
+    Quit,
+}
+
+/// Everything wim needs from "the thing showing pixels and reading keys."
+///
+/// The engine handles network, timers, async — the frontend only deals with
+/// the terminal-shaped surface. Implement this for crossterm (the cli does),
+/// for a test harness, for a web canvas, etc.
+pub trait Frontend {
+    fn set_path(&mut self, _path: &str) {}
+    fn set_title(&mut self, _title: &str) {}
+    fn log(&mut self, _level: u32, _msg: &str) {}
+    fn draw(&mut self, _cells: &[Cell]) {}
+    fn set_cursor(&mut self, _x: u16, _y: u16, _visible: bool) {}
+
+    /// Wait for the next user-driven event. Return `None` if the frontend
+    /// is shutting down (e.g., stdin closed).
+    fn next_event(&mut self) -> impl std::future::Future<Output = Option<UserEvent>> + '_;
+}
+
 enum BgEvent {
     Fetch { req_id: u32, status: u32, body: Vec<u8> },
     Timer { id: u32 },
 }
 
-pub struct HostState {
-    pub path: String,
-    pub title: String,
-    pub domain: String,
-    pub view_w: u16,
-    pub view_h: u16,
-    pub term_w: u16,
-    pub term_h: u16,
-    pub cursor: Option<(u16, u16)>,
-    pub table: ResourceTable,
-    dirty_chrome: bool,
-    bg_tx: mpsc::Sender<BgEvent>,
+struct HostState<F> {
+    view_w: u16,
+    view_h: u16,
+    frontend: F,
+    bg_tx: mpsc::UnboundedSender<BgEvent>,
+    http: reqwest::Client,
+    timers: HashMap<u32, AbortHandle>,
+    #[allow(dead_code)]
+    table: ResourceTable,
 }
 
-impl HostState {
-    fn new(
-        domain: String,
-        path: String,
-        term_w: u16,
-        term_h: u16,
-        bg_tx: mpsc::Sender<BgEvent>,
-    ) -> Self {
-        Self {
-            domain,
-            path,
-            title: String::new(),
-            view_w: term_w,
-            view_h: term_h.saturating_sub(1),
-            term_w,
-            term_h,
-            cursor: None,
-            table: ResourceTable::new(),
-            dirty_chrome: true,
-            bg_tx,
-        }
-    }
-}
-
-impl host_iface::Host for HostState {
+impl<F: Frontend> host_iface::Host for HostState<F> {
     fn set_path(&mut self, path: String) {
-        self.path = path;
-        self.dirty_chrome = true;
+        self.frontend.set_path(&path);
     }
 
     fn set_title(&mut self, title: String) {
-        self.title = title;
-        self.dirty_chrome = true;
+        self.frontend.set_title(&title);
     }
 
-    fn log(&mut self, _level: u32, _msg: String) {
-        // TODO: route to a log file
+    fn log(&mut self, level: u32, msg: String) {
+        self.frontend.log(level, &msg);
     }
 
-    fn draw(&mut self, cells: Vec<HostCell>) {
-        let mut out = stdout();
-        for c in cells {
-            if c.x >= self.view_w || c.y >= self.view_h {
-                continue;
-            }
-            let _ = queue!(
-                out,
-                cursor::MoveTo(c.x, c.y + 1),
-                SetForegroundColor(decode_color(c.fg)),
-                SetBackgroundColor(decode_color(c.bg)),
-                Print(char::from_u32(c.ch).unwrap_or('?')),
-                ResetColor,
-            );
-        }
-        if self.dirty_chrome {
-            let _ = draw_chrome(&mut out, &self.domain, &self.title, self.term_w);
-            self.dirty_chrome = false;
-        }
-        let _ = out.flush();
+    fn draw(&mut self, cells: Vec<Cell>) {
+        // Drop cells outside the viewport so the frontend can trust coords.
+        let view_w = self.view_w;
+        let view_h = self.view_h;
+        let filtered: Vec<Cell> = cells
+            .into_iter()
+            .filter(|c| c.x < view_w && c.y < view_h)
+            .collect();
+        self.frontend.draw(&filtered);
     }
 
     fn set_cursor(&mut self, x: u16, y: u16, visible: bool) {
-        let mut out = stdout();
-        if visible {
-            self.cursor = Some((x, y));
-            let _ = execute!(out, cursor::MoveTo(x, y + 1), cursor::Show);
-        } else {
-            self.cursor = None;
-            let _ = execute!(out, cursor::Hide);
-        }
+        self.frontend.set_cursor(x, y, visible);
     }
 
     fn exec(&mut self, _url: String) {}
@@ -130,21 +103,60 @@ impl host_iface::Host for HostState {
             .unwrap_or(0)
     }
 
-    fn timer_set(&mut self, id: u32, delay_ms: u32) {
+    fn timer_once(&mut self, id: u32, delay_ms: u32) {
         let tx = self.bg_tx.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(delay_ms as u64));
+        let h = tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
             let _ = tx.send(BgEvent::Timer { id });
         });
-    }
-    fn timer_clear(&mut self, _id: u32) {
-        // v1: orphan-and-ignore. The timer still fires but the SDK has dropped its waker.
+        self.timers.insert(id, h.abort_handle());
     }
 
-    fn fetch(&mut self, req_id: u32, req: host_iface::Request) {
+    fn timer_interval(&mut self, id: u32, period_ms: u32) {
         let tx = self.bg_tx.clone();
-        thread::spawn(move || {
-            let (status, body) = do_fetch(req);
+        let h = tokio::task::spawn_local(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(period_ms as u64));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            iv.tick().await;
+            loop {
+                iv.tick().await;
+                if tx.send(BgEvent::Timer { id }).is_err() {
+                    break;
+                }
+            }
+        });
+        self.timers.insert(id, h.abort_handle());
+    }
+
+    fn timer_clear(&mut self, id: u32) {
+        if let Some(h) = self.timers.remove(&id) {
+            h.abort();
+        }
+    }
+
+    fn fetch(&mut self, req_id: u32, req: Request) {
+        let tx = self.bg_tx.clone();
+        let client = self.http.clone();
+        tokio::task::spawn_local(async move {
+            let method = req
+                .method
+                .parse::<reqwest::Method>()
+                .unwrap_or(reqwest::Method::GET);
+            let mut builder = client.request(method, &req.url);
+            for h in &req.headers {
+                builder = builder.header(&h.name, &h.value);
+            }
+            if let Some(body) = req.body {
+                builder = builder.body(body);
+            }
+            let (status, body) = match builder.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16() as u32;
+                    let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+                    (status, body)
+                }
+                Err(_) => (0, Vec::new()),
+            };
             let _ = tx.send(BgEvent::Fetch { req_id, status, body });
         });
     }
@@ -154,183 +166,97 @@ impl host_iface::Host for HostState {
     fn ws_close(&mut self, _ws_id: u32) {}
 }
 
-fn do_fetch(req: host_iface::Request) -> (u32, Vec<u8>) {
-    let mut builder = match req.method.to_uppercase().as_str() {
-        "GET" => ureq::get(&req.url),
-        "POST" => ureq::post(&req.url),
-        "PUT" => ureq::put(&req.url),
-        "DELETE" => ureq::delete(&req.url),
-        "HEAD" => ureq::head(&req.url),
-        _ => return (0, Vec::new()),
-    };
-    for h in &req.headers {
-        builder = builder.set(&h.name, &h.value);
-    }
-    let resp = if let Some(body) = req.body {
-        builder.send_bytes(&body)
-    } else {
-        builder.call()
-    };
-    match resp {
-        Ok(r) => {
-            let status = r.status() as u32;
-            let mut body = Vec::new();
-            let _ = r.into_reader().read_to_end(&mut body);
-            (status, body)
-        }
-        Err(ureq::Error::Status(code, r)) => {
-            let mut body = Vec::new();
-            let _ = r.into_reader().read_to_end(&mut body);
-            (code as u32, body)
-        }
-        Err(_) => (0, Vec::new()),
-    }
+pub fn run<F: Frontend + 'static>(
+    component_bytes: &[u8],
+    path: String,
+    view_size: (u16, u16),
+    frontend: F,
+) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let local = tokio::task::LocalSet::new();
+    local.block_on(
+        &rt,
+        run_async(component_bytes.to_vec(), path, view_size, frontend),
+    )
 }
 
-fn draw_chrome<W: Write>(out: &mut W, domain: &str, title: &str, term_w: u16) -> Result<()> {
-    let text = if title.is_empty() {
-        domain.to_string()
-    } else {
-        format!("{} — {}", domain, title)
-    };
-    let mut padded = format!(" {} ", text);
-    if padded.len() > term_w as usize {
-        padded.truncate(term_w as usize);
-    } else {
-        padded.extend(std::iter::repeat(' ').take(term_w as usize - padded.len()));
-    }
-    queue!(
-        out,
-        cursor::MoveTo(0, 0),
-        SetForegroundColor(Color::Black),
-        SetBackgroundColor(Color::White),
-        Print(padded),
-        ResetColor,
-    )?;
-    Ok(())
-}
-
-fn decode_color(c: u32) -> Color {
-    if c == 0 {
-        return Color::Reset;
-    }
-    let r = ((c >> 16) & 0xFF) as u8;
-    let g = ((c >> 8) & 0xFF) as u8;
-    let b = (c & 0xFF) as u8;
-    Color::Rgb { r, g, b }
-}
-
-fn translate_key(k: event::KeyEvent) -> guest_exports::KeyEvent {
-    let code = match k.code {
-        KeyCode::Char(c) => c as u32,
-        KeyCode::Enter => 0x0D,
-        KeyCode::Esc => 0x1B,
-        KeyCode::Backspace => 0x08,
-        KeyCode::Tab => 0x09,
-        KeyCode::Left => 0x80,
-        KeyCode::Right => 0x81,
-        KeyCode::Up => 0x82,
-        KeyCode::Down => 0x83,
-        KeyCode::Home => 0x84,
-        KeyCode::End => 0x85,
-        KeyCode::PageUp => 0x86,
-        KeyCode::PageDown => 0x87,
-        KeyCode::Delete => 0x7F,
-        _ => 0,
-    };
-    let mut mods = 0u32;
-    if k.modifiers.contains(KeyModifiers::SHIFT) { mods |= 1; }
-    if k.modifiers.contains(KeyModifiers::CONTROL) { mods |= 2; }
-    if k.modifiers.contains(KeyModifiers::ALT) { mods |= 4; }
-    guest_exports::KeyEvent { code, mods }
-}
-
-pub fn run(component_bytes: &[u8], domain: String, path: String) -> Result<()> {
+async fn run_async<F: Frontend + 'static>(
+    component_bytes: Vec<u8>,
+    path: String,
+    (view_w, view_h): (u16, u16),
+    frontend: F,
+) -> Result<()> {
     let mut config = Config::new();
     config.wasm_component_model(true);
     let engine = Engine::new(&config)?;
-    let component = Component::from_binary(&engine, component_bytes)
+    let component = Component::from_binary(&engine, &component_bytes)
         .context("failed to load component")?;
 
-    let (bg_tx, bg_rx) = mpsc::channel::<BgEvent>();
+    let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgEvent>();
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("wim/", env!("CARGO_PKG_VERSION")))
+        .build()?;
 
-    let mut linker: Linker<HostState> = Linker::new(&engine);
-    host_iface::add_to_linker(&mut linker, |s: &mut HostState| s)?;
+    let mut linker: Linker<HostState<F>> = Linker::new(&engine);
+    host_iface::add_to_linker(&mut linker, |s: &mut HostState<F>| s)?;
 
-    let (term_w, term_h) = terminal::size()?;
-    let state = HostState::new(domain.clone(), path.clone(), term_w, term_h, bg_tx);
+    let state = HostState {
+        view_w,
+        view_h,
+        frontend,
+        bg_tx,
+        http,
+        timers: HashMap::new(),
+        table: ResourceTable::new(),
+    };
     let mut store = Store::new(&engine, state);
-
     let bindings = WimSite::instantiate(&mut store, &component, &linker)?;
     let guest = bindings.wim_abi_guest();
 
-    let _guard = TerminalGuard::enter()?;
-
-    {
-        let mut out = stdout();
-        queue!(out, terminal::Clear(ClearType::All))?;
-        draw_chrome(&mut out, &domain, "", term_w)?;
-        out.flush()?;
-    }
-
-    let (vw0, vh0) = { let s = store.data(); (s.view_w, s.view_h) };
-    guest.call_init(&mut store, vw0, vh0, &path)?;
+    guest.call_init(&mut store, view_w, view_h, &path)?;
 
     loop {
-        if event::poll(Duration::from_millis(20))? {
-            match event::read()? {
-                CtEvent::Key(k) if k.kind == KeyEventKind::Press => {
-                    if k.modifiers.contains(KeyModifiers::CONTROL)
-                        && matches!(k.code, KeyCode::Char('c'))
-                    {
-                        break;
+        tokio::select! {
+            ev = store.data_mut().frontend.next_event() => {
+                let ev = match ev {
+                    Some(e) => e,
+                    None => break,
+                };
+                match ev {
+                    UserEvent::Key { code, mods } => {
+                        let ke = KeyEvent { code, mods };
+                        guest.call_on_event(&mut store, &guest_exports::Event::Key(ke))?;
                     }
-                    let ke = translate_key(k);
-                    guest.call_on_event(&mut store, &guest_exports::Event::Key(ke))?;
-                }
-                CtEvent::Resize(w, h) => {
-                    {
-                        let s = store.data_mut();
-                        s.term_w = w;
-                        s.term_h = h;
-                        s.view_w = w;
-                        s.view_h = h.saturating_sub(1);
-                        s.dirty_chrome = true;
+                    UserEvent::Resize { width, height } => {
+                        {
+                            let s = store.data_mut();
+                            s.view_w = width;
+                            s.view_h = height;
+                        }
+                        guest.call_on_event(
+                            &mut store,
+                            &guest_exports::Event::Resize((width, height)),
+                        )?;
                     }
-                    let (vw, vh) = { let s = store.data(); (s.view_w, s.view_h) };
-                    guest.call_on_event(&mut store, &guest_exports::Event::Resize((vw, vh)))?;
+                    UserEvent::Quit => break,
                 }
-                _ => {}
             }
-        }
-
-        while let Ok(msg) = bg_rx.try_recv() {
-            match msg {
-                BgEvent::Fetch { req_id, status, body } => {
-                    let r = guest_exports::FetchResult { req_id, status, body };
-                    guest.call_on_event(&mut store, &guest_exports::Event::Fetch(r))?;
-                }
-                BgEvent::Timer { id } => {
-                    guest.call_on_event(&mut store, &guest_exports::Event::Timer(id))?;
+            msg = bg_rx.recv() => {
+                let Some(msg) = msg else { break; };
+                match msg {
+                    BgEvent::Fetch { req_id, status, body } => {
+                        let r = FetchResult { req_id, status, body };
+                        guest.call_on_event(&mut store, &guest_exports::Event::Fetch(r))?;
+                    }
+                    BgEvent::Timer { id } => {
+                        guest.call_on_event(&mut store, &guest_exports::Event::Timer(id))?;
+                    }
                 }
             }
         }
     }
 
     Ok(())
-}
-
-struct TerminalGuard;
-impl TerminalGuard {
-    fn enter() -> Result<Self> {
-        terminal::enable_raw_mode()?;
-        execute!(stdout(), terminal::EnterAlternateScreen, cursor::Hide)?;
-        Ok(Self)
-    }
-}
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = execute!(stdout(), cursor::Show, terminal::LeaveAlternateScreen);
-        let _ = terminal::disable_raw_mode();
-    }
 }

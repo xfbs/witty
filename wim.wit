@@ -29,7 +29,8 @@ interface host {
 
   // ---- Time / timers ----
   now-ms: func() -> u64;
-  timer-set: func(id: u32, delay-ms: u32);
+  timer-once: func(id: u32, delay-ms: u32);
+  timer-interval: func(id: u32, period-ms: u32);
   timer-clear: func(id: u32);
 
   // ---- Network ----

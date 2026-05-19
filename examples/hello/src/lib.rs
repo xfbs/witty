@@ -19,7 +19,7 @@ impl Site for Hello {
         let ticks = Rc::new(Cell::new(0u32));
         let ticks2 = ticks.clone();
         wim_sdk::spawn(async move {
-            let mut iv = wim_sdk::interval(Duration::from_millis(500));
+            let mut iv = wim_sdk::interval(Duration::from_millis(50));
             loop {
                 iv.tick().await;
                 ticks2.set(ticks2.get().wrapping_add(1));
