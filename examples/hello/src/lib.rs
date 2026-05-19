@@ -1,4 +1,8 @@
-use wim_sdk::ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use wim_sdk::ratatui::layout::{Alignment, Constraint, Direction, Layout};
 use wim_sdk::ratatui::style::{Color, Modifier, Style};
 use wim_sdk::ratatui::text::{Line, Span};
 use wim_sdk::ratatui::widgets::Paragraph;
@@ -6,16 +10,28 @@ use wim_sdk::{host, wim_main, Frame, Site};
 
 struct Hello {
     path: String,
+    ticks: Rc<Cell<u32>>,
 }
 
 impl Site for Hello {
     fn new(_w: u16, _h: u16, path: String) -> Self {
         host::set_title("hello");
-        Hello { path }
+        let ticks = Rc::new(Cell::new(0u32));
+        let ticks2 = ticks.clone();
+        wim_sdk::spawn(async move {
+            let mut iv = wim_sdk::interval(Duration::from_millis(500));
+            loop {
+                iv.tick().await;
+                ticks2.set(ticks2.get().wrapping_add(1));
+            }
+        });
+        Hello { path, ticks }
     }
 
     fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
+
+        let path_str = if self.path.is_empty() { "/" } else { &self.path };
 
         let lines = vec![
             Line::from(Span::styled(
@@ -23,10 +39,8 @@ impl Site for Hello {
                 Style::default().add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
-            Line::from(format!(
-                "path: {}",
-                if self.path.is_empty() { "/" } else { &self.path }
-            )),
+            Line::from(format!("path: {}", path_str)),
+            Line::from(format!("ticks: {}", self.ticks.get())),
             Line::from(""),
             Line::from(Span::styled(
                 "press Ctrl+C to exit",
@@ -46,11 +60,6 @@ impl Site for Hello {
 
         let block = Paragraph::new(lines).alignment(Alignment::Center);
         frame.render_widget(block, layout[1]);
-
-        // For neatness: paint the whole area background-clear by rendering a blank
-        // top + bottom band. ratatui already clears unchanged cells, so we don't
-        // need to do anything here in practice.
-        let _: Rect = layout[0];
     }
 }
 

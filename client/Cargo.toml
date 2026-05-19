@@ -11,3 +11,4 @@ path = "src/lib.rs"
 wasmtime = { workspace = true }
 crossterm = { workspace = true }
 anyhow = { workspace = true }
+ureq = { workspace = true }

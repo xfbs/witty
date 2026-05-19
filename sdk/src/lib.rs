@@ -1,19 +1,13 @@
 //! wim SDK — site authors build against this.
-//!
-//! Typical use:
-//! ```ignore
-//! use wim_sdk::{wim_main, Site, Frame};
-//!
-//! struct MySite;
-//! impl Site for MySite {
-//!     fn new(_w: u16, _h: u16, _path: String) -> Self { MySite }
-//!     fn render(&mut self, frame: &mut Frame) { /* draw widgets */ }
-//! }
-//! wim_main!(MySite);
-//! ```
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use ratatui::backend::{Backend, WindowSize};
 use ratatui::buffer::Cell as RCell;
@@ -28,23 +22,20 @@ wit_bindgen::generate!({
     default_bindings_module: "wim_sdk",
 });
 
-// Re-export the generated host imports so user code can call them directly
-// (e.g. wim_sdk::host::set_title("...")).
 pub use wim::abi::host;
+pub use wim::abi::host::{Header, Request};
 pub use exports::wim::abi::guest::{Event, FetchResult, KeyEvent, MouseEvent};
 
-// Re-export ratatui for site authors to construct widgets without an extra dep.
 pub use ratatui;
 pub type Frame<'a> = ratatui::Frame<'a>;
 
-/// What every wim site implements.
 pub trait Site: 'static + Sized {
     fn new(width: u16, height: u16, path: String) -> Self;
     fn on_event(&mut self, _event: Event) {}
     fn render(&mut self, frame: &mut Frame);
 }
 
-// ---------- ratatui Backend over the wim host imports ----------
+// ---------- ratatui Backend over wim host imports ----------
 
 pub struct WimBackend {
     width: u16,
@@ -137,12 +128,7 @@ impl Backend for WimBackend {
         for y in 0..self.height {
             for x in 0..self.width {
                 cells.push(host::Cell {
-                    x,
-                    y,
-                    ch: ' ' as u32,
-                    fg: 0,
-                    bg: 0,
-                    mods: 0,
+                    x, y, ch: ' ' as u32, fg: 0, bg: 0, mods: 0,
                 });
             }
         }
@@ -164,6 +150,183 @@ impl Backend for WimBackend {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+// ---------- Async executor ----------
+
+type TaskFut = Pin<Box<dyn Future<Output = ()> + 'static>>;
+
+struct Executor {
+    tasks: Vec<TaskFut>,
+}
+
+impl Executor {
+    const fn new() -> Self {
+        Executor { tasks: Vec::new() }
+    }
+
+    fn push(&mut self, fut: TaskFut) {
+        self.tasks.push(fut);
+    }
+
+    fn run_until_settled(&mut self) {
+        // We don't wire up real wakers — every event that could unblock a future
+        // updates the relevant pending slot before we poll. Re-polling every task
+        // until no one makes progress is enough.
+        let waker: &Waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        loop {
+            let mut made_progress = false;
+            let mut i = 0;
+            while i < self.tasks.len() {
+                match self.tasks[i].as_mut().poll(&mut cx) {
+                    Poll::Ready(()) => {
+                        let _ = self.tasks.swap_remove(i);
+                        made_progress = true;
+                    }
+                    Poll::Pending => i += 1,
+                }
+            }
+            if !made_progress {
+                break;
+            }
+        }
+    }
+}
+
+thread_local! {
+    static EXECUTOR: RefCell<Executor> = const { RefCell::new(Executor::new()) };
+    static NEXT_FETCH_ID: Cell<u32> = const { Cell::new(1) };
+    static NEXT_TIMER_ID: Cell<u32> = const { Cell::new(1) };
+    static PENDING_FETCHES: RefCell<HashMap<u32, Option<FetchResult>>> = RefCell::new(HashMap::new());
+    static PENDING_TIMERS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+}
+
+/// Spawn a future onto the SDK's single-threaded executor.
+///
+/// The future must own its captured state — typically you'll `clone()` an
+/// `Rc<RefCell<...>>` and `move` it in.
+pub fn spawn<F: Future<Output = ()> + 'static>(fut: F) {
+    EXECUTOR.with(|e| e.borrow_mut().push(Box::pin(fut)));
+}
+
+// ---- sleep / interval ----
+
+struct TimerFut {
+    id: u32,
+}
+
+impl Future for TimerFut {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        let fired = PENDING_TIMERS.with(|t| t.borrow_mut().remove(&self.id));
+        if fired { Poll::Ready(()) } else { Poll::Pending }
+    }
+}
+
+fn alloc_timer_id() -> u32 {
+    NEXT_TIMER_ID.with(|c| {
+        let v = c.get();
+        c.set(v.wrapping_add(1).max(1));
+        v
+    })
+}
+
+/// Wait for the given duration. Returns when the host fires our timer.
+pub fn sleep(duration: Duration) -> impl Future<Output = ()> {
+    let id = alloc_timer_id();
+    let ms = duration.as_millis().min(u32::MAX as u128) as u32;
+    host::timer_set(id, ms);
+    TimerFut { id }
+}
+
+/// A repeating timer. Each `tick().await` resolves after `period`.
+pub struct Interval {
+    period: Duration,
+}
+
+impl Interval {
+    pub fn new(period: Duration) -> Self {
+        Interval { period }
+    }
+    pub async fn tick(&mut self) {
+        sleep(self.period).await;
+    }
+}
+
+pub fn interval(period: Duration) -> Interval {
+    Interval::new(period)
+}
+
+// ---- fetch ----
+
+struct FetchFut {
+    req_id: u32,
+}
+
+impl Future for FetchFut {
+    type Output = FetchResult;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<FetchResult> {
+        PENDING_FETCHES.with(|p| {
+            let mut map = p.borrow_mut();
+            if let Some(slot) = map.get_mut(&self.req_id) {
+                if let Some(res) = slot.take() {
+                    map.remove(&self.req_id);
+                    return Poll::Ready(res);
+                }
+            }
+            Poll::Pending
+        })
+    }
+}
+
+fn alloc_fetch_id() -> u32 {
+    NEXT_FETCH_ID.with(|c| {
+        let v = c.get();
+        c.set(v.wrapping_add(1).max(1));
+        v
+    })
+}
+
+/// Issue an HTTP request. Returns when the host posts back a result.
+pub fn fetch(req: Request) -> impl Future<Output = FetchResult> {
+    let req_id = alloc_fetch_id();
+    PENDING_FETCHES.with(|p| { p.borrow_mut().insert(req_id, None); });
+    host::fetch(req_id, &req);
+    FetchFut { req_id }
+}
+
+/// Convenience: GET request.
+pub fn get(url: impl Into<String>) -> impl Future<Output = FetchResult> {
+    fetch(Request {
+        url: url.into(),
+        method: "GET".into(),
+        headers: Vec::new(),
+        body: None,
+    })
+}
+
+// ---- Event delivery from the runtime ----
+
+fn deliver_event_to_async(e: &Event) {
+    match e {
+        Event::Fetch(r) => {
+            PENDING_FETCHES.with(|p| {
+                let mut map = p.borrow_mut();
+                if let Some(slot) = map.get_mut(&r.req_id) {
+                    *slot = Some(r.clone());
+                }
+            });
+        }
+        Event::Timer(id) => {
+            PENDING_TIMERS.with(|t| { t.borrow_mut().insert(*id); });
+        }
+        _ => {}
+    }
+}
+
+fn drive_executor() {
+    EXECUTOR.with(|e| e.borrow_mut().run_until_settled());
 }
 
 // ---------- Runtime ----------
@@ -188,9 +351,16 @@ impl<S: Site> AppDyn for App<S> {
             }
             let _ = self.terminal.resize(Rect::new(0, 0, w, h));
         }
+
+        deliver_event_to_async(&e);
+        drive_executor();
+
         self.site.on_event(e);
+        drive_executor();
+
         self.render_now();
     }
+
     fn render_now(&mut self) {
         let _ = self.terminal.draw(|f| self.site.render(f));
     }
@@ -205,6 +375,8 @@ pub fn boot<S: Site>(width: u16, height: u16, path: String) {
     let backend = WimBackend::new(width, height);
     let terminal = Terminal::new(backend).expect("WimBackend never errors on init");
     let site = S::new(width, height, path);
+    // S::new may have spawned tasks — drive them to first await before we paint.
+    drive_executor();
     let mut app: Box<dyn AppDyn> = Box::new(App { site, terminal });
     app.render_now();
     APP.with(|s| *s.borrow_mut() = Some(app));
