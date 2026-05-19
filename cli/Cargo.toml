@@ -1,0 +1,13 @@
+[package]
+name = "wim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wim"
+path = "src/main.rs"
+
+[dependencies]
+wim-client = { path = "../client" }
+anyhow = { workspace = true }

@@ -1,0 +1,72 @@
+package wim:abi@0.1.0;
+
+interface host {
+  // ---- Chrome ----
+  set-path: func(path: string);
+  set-title: func(title: string);
+  log: func(level: u32, msg: string);
+
+  // ---- Render ----
+  record cell {
+    x: u16,
+    y: u16,
+    ch: u32,
+    fg: u32,
+    bg: u32,
+    mods: u16,
+  }
+  draw: func(cells: list<cell>);
+  set-cursor: func(x: u16, y: u16, visible: bool);
+
+  // ---- Navigation ----
+  exec: func(url: string);
+  navigate: func(url: string);
+
+  // ---- Storage (KV for v1, SQLite later) ----
+  kv-get: func(key: string) -> option<list<u8>>;
+  kv-set: func(key: string, value: list<u8>);
+  kv-delete: func(key: string);
+
+  // ---- Time / timers ----
+  now-ms: func() -> u64;
+  timer-set: func(id: u32, delay-ms: u32);
+  timer-clear: func(id: u32);
+
+  // ---- Network ----
+  record header { name: string, value: string }
+  record request {
+    url: string,
+    method: string,
+    headers: list<header>,
+    body: option<list<u8>>,
+  }
+  fetch: func(req-id: u32, req: request);
+  ws-open: func(ws-id: u32, url: string);
+  ws-send: func(ws-id: u32, data: list<u8>);
+  ws-close: func(ws-id: u32);
+}
+
+interface guest {
+  record key-event { code: u32, mods: u32 }
+  record mouse-event { x: u16, y: u16, button: u32, kind: u32 }
+  record fetch-result { req-id: u32, status: u32, body: list<u8> }
+
+  variant event {
+    key(key-event),
+    mouse(mouse-event),
+    resize(tuple<u16, u16>),
+    timer(u32),
+    fetch(fetch-result),
+    ws-open(u32),
+    ws-message(tuple<u32, list<u8>>),
+    ws-close(tuple<u32, u32>),
+  }
+
+  init: func(width: u16, height: u16, path: string);
+  on-event: func(e: event);
+}
+
+world wim-site {
+  import host;
+  export guest;
+}

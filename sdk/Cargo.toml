@@ -1,0 +1,12 @@
+[package]
+name = "wim-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+wit-bindgen = { workspace = true }
+ratatui = { workspace = true }
