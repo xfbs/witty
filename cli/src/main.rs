@@ -1,4 +1,5 @@
 use std::io::{stdout, Write};
+use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use crossterm::{
@@ -39,6 +40,10 @@ fn main() -> Result<()> {
     }
 
     let view_size = (term_w, term_h.saturating_sub(1));
+    let data_dir = data_dir();
+    std::fs::create_dir_all(&data_dir).ok();
+    let db_path = data_dir.join(format!("{}.sqlite", domain));
+
     let frontend = CrosstermFrontend {
         domain,
         title: String::new(),
@@ -49,7 +54,17 @@ fn main() -> Result<()> {
         dirty_chrome: false,
     };
 
-    wim_client::run(&bytes, "/".to_string(), view_size, frontend)
+    wim_client::run(&bytes, "/".to_string(), view_size, Some(db_path), frontend)
+}
+
+fn data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
+        return PathBuf::from(dir).join("wim");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/share/wim");
+    }
+    std::env::temp_dir().join("wim")
 }
 
 struct CrosstermFrontend {

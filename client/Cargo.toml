@@ -13,3 +13,4 @@ anyhow = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }
+rusqlite = { workspace = true }

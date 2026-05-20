@@ -1,16 +1,13 @@
 //! Helpers for headless integration tests of wim.
-//!
-//! Use `RecordingFrontend` together with `wim_client::run` to drive a fixture
-//! component, feed it synthetic events via `RecordingHandle`, and assert on
-//! the resulting screen via `RecordedState::screen`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use wim_client::{Cell, Frontend, UserEvent};
 
-/// Load a fixture wasm component built by `just build-fixtures`.
 pub fn load_fixture(name: &str) -> Vec<u8> {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let path = PathBuf::from(manifest_dir)
@@ -21,7 +18,7 @@ pub fn load_fixture(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| {
         panic!(
             "failed to load fixture at {}: {}.\n\
-             Did you forget to run `just test` (or `just build-fixtures`)?",
+             Did you forget to run `just test` (or `just fixtures`)?",
             path.display(),
             e,
         )
@@ -37,8 +34,6 @@ pub struct RecordedState {
 }
 
 impl RecordedState {
-    /// Reconstruct the screen by applying every draw in order. Trailing
-    /// whitespace on each row is stripped to make assertions readable.
     pub fn screen(&self, w: u16, h: u16) -> String {
         let mut grid = vec![vec![' '; w as usize]; h as usize];
         for draw in &self.draws {
@@ -57,13 +52,11 @@ impl RecordedState {
     }
 }
 
-/// A test frontend that records every output and emits events from a queue.
 pub struct RecordingFrontend {
     inner: Arc<Mutex<RecordedState>>,
     events: mpsc::UnboundedReceiver<Option<UserEvent>>,
 }
 
-/// Test-side handle: push events, snapshot recorded state, shut down.
 #[derive(Clone)]
 pub struct RecordingHandle {
     inner: Arc<Mutex<RecordedState>>,
@@ -82,17 +75,12 @@ impl RecordingFrontend {
 }
 
 impl RecordingHandle {
-    /// Queue an event for the frontend to return from `next_event`.
     pub fn send(&self, ev: UserEvent) {
         let _ = self.sender.send(Some(ev));
     }
-
-    /// Signal the frontend to return `None` from `next_event`, ending the loop.
     pub fn close(&self) {
         let _ = self.sender.send(None);
     }
-
-    /// Take a snapshot of everything recorded so far.
     pub fn snapshot(&self) -> RecordedState {
         self.inner.lock().expect("RecordedState poisoned").clone()
     }
@@ -111,8 +99,87 @@ impl Frontend for RecordingFrontend {
     fn set_cursor(&mut self, x: u16, y: u16, visible: bool) {
         self.inner.lock().unwrap().cursor = Some((x, y, visible));
     }
-
     async fn next_event(&mut self) -> Option<UserEvent> {
         self.events.recv().await.flatten()
+    }
+}
+
+/// Runs an engine on a background thread so the test can poll its recorded
+/// state, inject events, and finally shut it down. Each `EngineRun` gets its
+/// own fresh SQLite tempdir.
+pub struct EngineRun {
+    thread: Option<JoinHandle<anyhow::Result<()>>>,
+    handle: RecordingHandle,
+    _tmpdir: tempfile::TempDir,
+}
+
+impl EngineRun {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        let (frontend, handle) = RecordingFrontend::new();
+        let h2 = handle.clone();
+        let tmpdir = tempfile::tempdir().expect("create tempdir");
+        let db_path = tmpdir.path().join("wim.sqlite");
+        let thread = std::thread::spawn(move || {
+            wim_client::run(&bytes, "/".into(), (80, 24), Some(db_path), frontend)
+        });
+        EngineRun {
+            thread: Some(thread),
+            handle: h2,
+            _tmpdir: tmpdir,
+        }
+    }
+
+    pub fn send(&self, ev: UserEvent) {
+        self.handle.send(ev);
+    }
+
+    pub fn snapshot(&self) -> RecordedState {
+        self.handle.snapshot()
+    }
+
+    /// Block until `predicate` returns true on the recorded state, or `timeout`
+    /// expires. Polls every 20 ms. Panics on timeout, dumping the screen.
+    pub fn wait_for<F>(&self, timeout: Duration, mut predicate: F)
+    where
+        F: FnMut(&RecordedState) -> bool,
+    {
+        let start = Instant::now();
+        loop {
+            {
+                let s = self.handle.snapshot();
+                if predicate(&s) {
+                    return;
+                }
+            }
+            if start.elapsed() > timeout {
+                let s = self.handle.snapshot();
+                panic!(
+                    "timed out after {:?}; screen at timeout:\n{}",
+                    timeout,
+                    s.screen(80, 24),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Signal shutdown and join the engine thread. Returns the final snapshot.
+    pub fn shutdown(mut self) -> RecordedState {
+        self.handle.close();
+        if let Some(t) = self.thread.take() {
+            t.join().expect("engine thread panicked").expect("engine returned error");
+        }
+        self.handle.snapshot()
+    }
+}
+
+impl Drop for EngineRun {
+    fn drop(&mut self) {
+        // If the test panicked before calling shutdown, still try to release
+        // the engine thread so the test runner doesn't hang.
+        self.handle.close();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }

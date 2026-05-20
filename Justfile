@@ -10,8 +10,9 @@ hello:
 
 fixtures:
   mkdir -p target/wim-fixtures
-  cargo build -p wim-fixture-minimal --target wasm32-unknown-unknown --release
+  cargo build -p wim-fixture-minimal -p wim-fixture-sqlite --target wasm32-unknown-unknown --release
   wasm-tools component new target/wasm32-unknown-unknown/release/wim_fixture_minimal.wasm -o target/wim-fixtures/minimal.wasm
+  wasm-tools component new target/wasm32-unknown-unknown/release/wim_fixture_sqlite.wasm -o target/wim-fixtures/sqlite.wasm
 
 test: fixtures
   cargo test -p wim-tests

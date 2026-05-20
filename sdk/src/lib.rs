@@ -23,8 +23,19 @@ wit_bindgen::generate!({
 });
 
 pub use wim::abi::host;
-pub use wim::abi::host::{Header, Request};
-pub use exports::wim::abi::guest::{Event, FetchResult, KeyEvent, MouseEvent};
+pub use wim::abi::host::{Header, Request, SqlError, SqlRow, Value};
+pub use exports::wim::abi::guest::{Event, FetchResult, KeyEvent, MouseEvent, SqlExecEvent, SqlOpenEvent, SqlQueryEvent};
+
+// Convenient construction of `Value` from Rust primitives so users can write
+// `&[42.into(), "hi".into()]`.
+impl From<i64> for Value { fn from(v: i64) -> Self { Value::Integer(v) } }
+impl From<i32> for Value { fn from(v: i32) -> Self { Value::Integer(v as i64) } }
+impl From<u32> for Value { fn from(v: u32) -> Self { Value::Integer(v as i64) } }
+impl From<f64> for Value { fn from(v: f64) -> Self { Value::Real(v) } }
+impl From<&str> for Value { fn from(v: &str) -> Self { Value::Text(v.to_string()) } }
+impl From<String> for Value { fn from(v: String) -> Self { Value::Text(v) } }
+impl From<Vec<u8>> for Value { fn from(v: Vec<u8>) -> Self { Value::Blob(v) } }
+impl From<&[u8]> for Value { fn from(v: &[u8]) -> Self { Value::Blob(v.to_vec()) } }
 
 pub use ratatui;
 pub type Frame<'a> = ratatui::Frame<'a>;
@@ -198,8 +209,12 @@ thread_local! {
     static EXECUTOR: RefCell<Executor> = const { RefCell::new(Executor::new()) };
     static NEXT_FETCH_ID: Cell<u32> = const { Cell::new(1) };
     static NEXT_TIMER_ID: Cell<u32> = const { Cell::new(1) };
+    static NEXT_SQL_REQ_ID: Cell<u32> = const { Cell::new(1) };
     static PENDING_FETCHES: RefCell<HashMap<u32, Option<FetchResult>>> = RefCell::new(HashMap::new());
     static PENDING_TIMERS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+    static PENDING_SQL_OPEN: RefCell<HashMap<u32, Option<Result<u32, SqlError>>>> = RefCell::new(HashMap::new());
+    static PENDING_SQL_QUERY: RefCell<HashMap<u32, Option<Result<Vec<SqlRow>, SqlError>>>> = RefCell::new(HashMap::new());
+    static PENDING_SQL_EXEC: RefCell<HashMap<u32, Option<Result<u64, SqlError>>>> = RefCell::new(HashMap::new());
 }
 
 /// Spawn a future onto the SDK's single-threaded executor.
@@ -318,6 +333,117 @@ pub fn get(url: impl Into<String>) -> impl Future<Output = FetchResult> {
     })
 }
 
+// ---- SQL ----
+
+pub mod sql {
+    use super::*;
+
+    fn alloc_req_id() -> u32 {
+        NEXT_SQL_REQ_ID.with(|c| {
+            let v = c.get();
+            c.set(v.wrapping_add(1).max(1));
+            v
+        })
+    }
+
+    struct OpenFut { req_id: u32 }
+    impl Future for OpenFut {
+        type Output = Result<u32, SqlError>;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            PENDING_SQL_OPEN.with(|p| {
+                let mut m = p.borrow_mut();
+                if let Some(slot) = m.get_mut(&self.req_id) {
+                    if let Some(r) = slot.take() {
+                        m.remove(&self.req_id);
+                        return Poll::Ready(r);
+                    }
+                }
+                Poll::Pending
+            })
+        }
+    }
+
+    struct QueryFut { req_id: u32 }
+    impl Future for QueryFut {
+        type Output = Result<Vec<SqlRow>, SqlError>;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            PENDING_SQL_QUERY.with(|p| {
+                let mut m = p.borrow_mut();
+                if let Some(slot) = m.get_mut(&self.req_id) {
+                    if let Some(r) = slot.take() {
+                        m.remove(&self.req_id);
+                        return Poll::Ready(r);
+                    }
+                }
+                Poll::Pending
+            })
+        }
+    }
+
+    struct ExecFut { req_id: u32 }
+    impl Future for ExecFut {
+        type Output = Result<u64, SqlError>;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            PENDING_SQL_EXEC.with(|p| {
+                let mut m = p.borrow_mut();
+                if let Some(slot) = m.get_mut(&self.req_id) {
+                    if let Some(r) = slot.take() {
+                        m.remove(&self.req_id);
+                        return Poll::Ready(r);
+                    }
+                }
+                Poll::Pending
+            })
+        }
+    }
+
+    /// A SQLite connection. Drops close the host-side connection.
+    pub struct Connection {
+        conn_id: u32,
+    }
+
+    impl Connection {
+        /// Open a fresh connection to the origin's database.
+        pub async fn open() -> Result<Self, SqlError> {
+            let req_id = alloc_req_id();
+            PENDING_SQL_OPEN.with(|p| { p.borrow_mut().insert(req_id, None); });
+            host::sql_open(req_id);
+            let conn_id = OpenFut { req_id }.await?;
+            Ok(Connection { conn_id })
+        }
+
+        pub async fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<SqlRow>, SqlError> {
+            let req_id = alloc_req_id();
+            PENDING_SQL_QUERY.with(|p| { p.borrow_mut().insert(req_id, None); });
+            host::sql_query(req_id, self.conn_id, sql, params);
+            QueryFut { req_id }.await
+        }
+
+        pub async fn exec(&self, sql: &str, params: &[Value]) -> Result<u64, SqlError> {
+            let req_id = alloc_req_id();
+            PENDING_SQL_EXEC.with(|p| { p.borrow_mut().insert(req_id, None); });
+            host::sql_exec(req_id, self.conn_id, sql, params);
+            ExecFut { req_id }.await
+        }
+
+        pub async fn begin(&self) -> Result<(), SqlError> {
+            self.exec("BEGIN", &[]).await.map(|_| ())
+        }
+        pub async fn commit(&self) -> Result<(), SqlError> {
+            self.exec("COMMIT", &[]).await.map(|_| ())
+        }
+        pub async fn rollback(&self) -> Result<(), SqlError> {
+            self.exec("ROLLBACK", &[]).await.map(|_| ())
+        }
+    }
+
+    impl Drop for Connection {
+        fn drop(&mut self) {
+            host::sql_close(self.conn_id);
+        }
+    }
+}
+
 // ---- Event delivery from the runtime ----
 
 fn deliver_event_to_async(e: &Event) {
@@ -332,6 +458,30 @@ fn deliver_event_to_async(e: &Event) {
         }
         Event::Timer(id) => {
             PENDING_TIMERS.with(|t| { t.borrow_mut().insert(*id); });
+        }
+        Event::SqlOpen(ev) => {
+            PENDING_SQL_OPEN.with(|p| {
+                let mut m = p.borrow_mut();
+                if let Some(slot) = m.get_mut(&ev.req_id) {
+                    *slot = Some(ev.outcome.clone());
+                }
+            });
+        }
+        Event::SqlQuery(ev) => {
+            PENDING_SQL_QUERY.with(|p| {
+                let mut m = p.borrow_mut();
+                if let Some(slot) = m.get_mut(&ev.req_id) {
+                    *slot = Some(ev.outcome.clone());
+                }
+            });
+        }
+        Event::SqlExec(ev) => {
+            PENDING_SQL_EXEC.with(|p| {
+                let mut m = p.borrow_mut();
+                if let Some(slot) = m.get_mut(&ev.req_id) {
+                    *slot = Some(ev.outcome.clone());
+                }
+            });
         }
         _ => {}
     }

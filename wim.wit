@@ -22,11 +22,6 @@ interface host {
   exec: func(url: string);
   navigate: func(url: string);
 
-  // ---- Storage (KV for v1, SQLite later) ----
-  kv-get: func(key: string) -> option<list<u8>>;
-  kv-set: func(key: string, value: list<u8>);
-  kv-delete: func(key: string);
-
   // ---- Time / timers ----
   now-ms: func() -> u64;
   timer-once: func(id: u32, delay-ms: u32);
@@ -45,12 +40,40 @@ interface host {
   ws-open: func(ws-id: u32, url: string);
   ws-send: func(ws-id: u32, data: list<u8>);
   ws-close: func(ws-id: u32);
+
+  // ---- SQLite ----
+  // Values that round-trip through SQLite parameters and result columns.
+  variant value {
+    null,
+    integer(s64),
+    real(f64),
+    text(string),
+    blob(list<u8>),
+  }
+  record sql-row { values: list<value> }
+  variant sql-error {
+    syntax(string),
+    constraint(string),
+    busy,
+    no-database,
+    other(string),
+  }
+  // Async; results delivered via guest events. conn-id is returned by sql-open.
+  sql-open: func(req-id: u32);
+  sql-close: func(conn-id: u32);
+  sql-query: func(req-id: u32, conn-id: u32, sql: string, params: list<value>);
+  sql-exec: func(req-id: u32, conn-id: u32, sql: string, params: list<value>);
 }
 
 interface guest {
   record key-event { code: u32, mods: u32 }
   record mouse-event { x: u16, y: u16, button: u32, kind: u32 }
   record fetch-result { req-id: u32, status: u32, body: list<u8> }
+
+  use host.{sql-row, sql-error};
+  record sql-open-event { req-id: u32, outcome: result<u32, sql-error> }
+  record sql-query-event { req-id: u32, outcome: result<list<sql-row>, sql-error> }
+  record sql-exec-event { req-id: u32, outcome: result<u64, sql-error> }
 
   variant event {
     key(key-event),
@@ -61,6 +84,9 @@ interface guest {
     ws-open(u32),
     ws-message(tuple<u32, list<u8>>),
     ws-close(tuple<u32, u32>),
+    sql-open(sql-open-event),
+    sql-query(sql-query-event),
+    sql-exec(sql-exec-event),
   }
 
   init: func(width: u16, height: u16, path: string);

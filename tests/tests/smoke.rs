@@ -1,21 +1,12 @@
-use wim_tests::{load_fixture, RecordingFrontend};
+use std::time::Duration;
+
+use wim_tests::{load_fixture, EngineRun};
 
 #[test]
 fn minimal_renders_ready() {
-    let bytes = load_fixture("minimal");
-    let (frontend, handle) = RecordingFrontend::new();
-
-    // After init paints, signal end-of-stream so the run loop returns.
-    handle.close();
-
-    wim_client::run(&bytes, "/".to_string(), (80, 24), frontend).unwrap();
-
-    let state = handle.snapshot();
-    let screen = state.screen(80, 24);
-    assert!(
-        screen.contains("ready"),
-        "expected 'ready' on the screen, got:\n{}",
-        screen,
-    );
+    let engine = EngineRun::new(load_fixture("minimal"));
+    engine.wait_for(Duration::from_secs(2), |s| s.screen(80, 24).contains("ready"));
+    let state = engine.shutdown();
+    assert!(state.screen(80, 24).contains("ready"));
     assert_eq!(state.title, "minimal");
 }

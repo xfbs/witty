@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["client", "cli", "sdk", "examples/hello", "fixtures/minimal", "tests"]
+members = ["client", "cli", "sdk", "examples/hello", "fixtures/minimal", "fixtures/sqlite", "tests"]
 default-members = ["client", "cli", "sdk"]
 
 [workspace.package]
@@ -17,3 +17,5 @@ anyhow = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"

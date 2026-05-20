@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -15,12 +17,11 @@ wasmtime::component::bindgen!({
 });
 
 pub use exports::wim::abi::guest::{FetchResult, KeyEvent, MouseEvent};
-pub use wim::abi::host::{Cell, Header, Request};
+pub use wim::abi::host::{Cell, Header, Request, SqlError, SqlRow, Value};
 
 use exports::wim::abi::guest as guest_exports;
 use wim::abi::host as host_iface;
 
-/// User-facing event the frontend produces.
 #[derive(Debug, Clone)]
 pub enum UserEvent {
     Key { code: u32, mods: u32 },
@@ -28,26 +29,26 @@ pub enum UserEvent {
     Quit,
 }
 
-/// Everything wim needs from "the thing showing pixels and reading keys."
-///
-/// The engine handles network, timers, async — the frontend only deals with
-/// the terminal-shaped surface. Implement this for crossterm (the cli does),
-/// for a test harness, for a web canvas, etc.
 pub trait Frontend {
     fn set_path(&mut self, _path: &str) {}
     fn set_title(&mut self, _title: &str) {}
     fn log(&mut self, _level: u32, _msg: &str) {}
     fn draw(&mut self, _cells: &[Cell]) {}
     fn set_cursor(&mut self, _x: u16, _y: u16, _visible: bool) {}
-
-    /// Wait for the next user-driven event. Return `None` if the frontend
-    /// is shutting down (e.g., stdin closed).
     fn next_event(&mut self) -> impl std::future::Future<Output = Option<UserEvent>> + '_;
 }
 
 enum BgEvent {
     Fetch { req_id: u32, status: u32, body: Vec<u8> },
     Timer { id: u32 },
+    SqlOpen { req_id: u32, result: Result<u32, SqlError> },
+    SqlQuery { req_id: u32, result: Result<Vec<SqlRow>, SqlError> },
+    SqlExec { req_id: u32, result: Result<u64, SqlError> },
+}
+
+enum SqlWork {
+    Query { req_id: u32, sql: String, params: Vec<Value> },
+    Exec { req_id: u32, sql: String, params: Vec<Value> },
 }
 
 struct HostState<F> {
@@ -57,25 +58,19 @@ struct HostState<F> {
     bg_tx: mpsc::UnboundedSender<BgEvent>,
     http: reqwest::Client,
     timers: HashMap<u32, AbortHandle>,
+    sql_db_path: Option<PathBuf>,
+    sql_connections: HashMap<u32, std_mpsc::Sender<SqlWork>>,
+    sql_next_conn_id: u32,
     #[allow(dead_code)]
     table: ResourceTable,
 }
 
 impl<F: Frontend> host_iface::Host for HostState<F> {
-    fn set_path(&mut self, path: String) {
-        self.frontend.set_path(&path);
-    }
-
-    fn set_title(&mut self, title: String) {
-        self.frontend.set_title(&title);
-    }
-
-    fn log(&mut self, level: u32, msg: String) {
-        self.frontend.log(level, &msg);
-    }
+    fn set_path(&mut self, path: String) { self.frontend.set_path(&path); }
+    fn set_title(&mut self, title: String) { self.frontend.set_title(&title); }
+    fn log(&mut self, level: u32, msg: String) { self.frontend.log(level, &msg); }
 
     fn draw(&mut self, cells: Vec<Cell>) {
-        // Drop cells outside the viewport so the frontend can trust coords.
         let view_w = self.view_w;
         let view_h = self.view_h;
         let filtered: Vec<Cell> = cells
@@ -91,10 +86,6 @@ impl<F: Frontend> host_iface::Host for HostState<F> {
 
     fn exec(&mut self, _url: String) {}
     fn navigate(&mut self, _url: String) {}
-
-    fn kv_get(&mut self, _key: String) -> Option<Vec<u8>> { None }
-    fn kv_set(&mut self, _key: String, _value: Vec<u8>) {}
-    fn kv_delete(&mut self, _key: String) {}
 
     fn now_ms(&mut self) -> u64 {
         std::time::SystemTime::now()
@@ -120,28 +111,21 @@ impl<F: Frontend> host_iface::Host for HostState<F> {
             iv.tick().await;
             loop {
                 iv.tick().await;
-                if tx.send(BgEvent::Timer { id }).is_err() {
-                    break;
-                }
+                if tx.send(BgEvent::Timer { id }).is_err() { break; }
             }
         });
         self.timers.insert(id, h.abort_handle());
     }
 
     fn timer_clear(&mut self, id: u32) {
-        if let Some(h) = self.timers.remove(&id) {
-            h.abort();
-        }
+        if let Some(h) = self.timers.remove(&id) { h.abort(); }
     }
 
     fn fetch(&mut self, req_id: u32, req: Request) {
         let tx = self.bg_tx.clone();
         let client = self.http.clone();
         tokio::task::spawn_local(async move {
-            let method = req
-                .method
-                .parse::<reqwest::Method>()
-                .unwrap_or(reqwest::Method::GET);
+            let method = req.method.parse::<reqwest::Method>().unwrap_or(reqwest::Method::GET);
             let mut builder = client.request(method, &req.url);
             for h in &req.headers {
                 builder = builder.header(&h.name, &h.value);
@@ -164,12 +148,168 @@ impl<F: Frontend> host_iface::Host for HostState<F> {
     fn ws_open(&mut self, _ws_id: u32, _url: String) {}
     fn ws_send(&mut self, _ws_id: u32, _data: Vec<u8>) {}
     fn ws_close(&mut self, _ws_id: u32) {}
+
+    fn sql_open(&mut self, req_id: u32) {
+        let Some(db_path) = self.sql_db_path.clone() else {
+            let _ = self.bg_tx.send(BgEvent::SqlOpen {
+                req_id,
+                result: Err(SqlError::NoDatabase),
+            });
+            return;
+        };
+        let conn_id = self.sql_next_conn_id;
+        self.sql_next_conn_id += 1;
+
+        let (work_tx, work_rx) = std_mpsc::channel::<SqlWork>();
+        let bg_tx = self.bg_tx.clone();
+        std::thread::spawn(move || sql_worker(db_path, conn_id, req_id, work_rx, bg_tx));
+        self.sql_connections.insert(conn_id, work_tx);
+    }
+
+    fn sql_close(&mut self, conn_id: u32) {
+        // Dropping the sender ends the worker's recv loop.
+        self.sql_connections.remove(&conn_id);
+    }
+
+    fn sql_query(&mut self, req_id: u32, conn_id: u32, sql: String, params: Vec<Value>) {
+        let Some(tx) = self.sql_connections.get(&conn_id) else {
+            let _ = self.bg_tx.send(BgEvent::SqlQuery {
+                req_id,
+                result: Err(SqlError::Other(format!("unknown conn-id {conn_id}"))),
+            });
+            return;
+        };
+        if tx.send(SqlWork::Query { req_id, sql, params }).is_err() {
+            let _ = self.bg_tx.send(BgEvent::SqlQuery {
+                req_id,
+                result: Err(SqlError::Other("connection closed".into())),
+            });
+        }
+    }
+
+    fn sql_exec(&mut self, req_id: u32, conn_id: u32, sql: String, params: Vec<Value>) {
+        let Some(tx) = self.sql_connections.get(&conn_id) else {
+            let _ = self.bg_tx.send(BgEvent::SqlExec {
+                req_id,
+                result: Err(SqlError::Other(format!("unknown conn-id {conn_id}"))),
+            });
+            return;
+        };
+        if tx.send(SqlWork::Exec { req_id, sql, params }).is_err() {
+            let _ = self.bg_tx.send(BgEvent::SqlExec {
+                req_id,
+                result: Err(SqlError::Other("connection closed".into())),
+            });
+        }
+    }
+}
+
+fn sql_worker(
+    db_path: PathBuf,
+    conn_id: u32,
+    open_req_id: u32,
+    work_rx: std_mpsc::Receiver<SqlWork>,
+    bg_tx: mpsc::UnboundedSender<BgEvent>,
+) {
+    let conn = match rusqlite::Connection::open(&db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = bg_tx.send(BgEvent::SqlOpen {
+                req_id: open_req_id,
+                result: Err(SqlError::Other(e.to_string())),
+            });
+            return;
+        }
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    let _ = bg_tx.send(BgEvent::SqlOpen {
+        req_id: open_req_id,
+        result: Ok(conn_id),
+    });
+
+    while let Ok(work) = work_rx.recv() {
+        match work {
+            SqlWork::Query { req_id, sql, params } => {
+                let result = run_query(&conn, &sql, &params);
+                let _ = bg_tx.send(BgEvent::SqlQuery { req_id, result });
+            }
+            SqlWork::Exec { req_id, sql, params } => {
+                let result = run_exec(&conn, &sql, &params);
+                let _ = bg_tx.send(BgEvent::SqlExec { req_id, result });
+            }
+        }
+    }
+}
+
+fn run_query(conn: &rusqlite::Connection, sql: &str, params: &[Value]) -> Result<Vec<SqlRow>, SqlError> {
+    let mut stmt = conn.prepare(sql).map_err(sql_err)?;
+    let n_cols = stmt.column_count();
+    let rsql_params: Vec<rusqlite::types::Value> = params.iter().map(value_to_rusqlite).collect();
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(rsql_params.iter()))
+        .map_err(sql_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_err)? {
+        let mut values = Vec::with_capacity(n_cols);
+        for i in 0..n_cols {
+            let v: rusqlite::types::Value = row.get(i).map_err(sql_err)?;
+            values.push(rusqlite_to_value(v));
+        }
+        out.push(SqlRow { values });
+    }
+    Ok(out)
+}
+
+fn run_exec(conn: &rusqlite::Connection, sql: &str, params: &[Value]) -> Result<u64, SqlError> {
+    let rsql_params: Vec<rusqlite::types::Value> = params.iter().map(value_to_rusqlite).collect();
+    conn.execute(sql, rusqlite::params_from_iter(rsql_params.iter()))
+        .map(|n| n as u64)
+        .map_err(sql_err)
+}
+
+fn value_to_rusqlite(v: &Value) -> rusqlite::types::Value {
+    match v {
+        Value::Null => rusqlite::types::Value::Null,
+        Value::Integer(i) => rusqlite::types::Value::Integer(*i),
+        Value::Real(f) => rusqlite::types::Value::Real(*f),
+        Value::Text(s) => rusqlite::types::Value::Text(s.clone()),
+        Value::Blob(b) => rusqlite::types::Value::Blob(b.clone()),
+    }
+}
+
+fn rusqlite_to_value(v: rusqlite::types::Value) -> Value {
+    match v {
+        rusqlite::types::Value::Null => Value::Null,
+        rusqlite::types::Value::Integer(i) => Value::Integer(i),
+        rusqlite::types::Value::Real(f) => Value::Real(f),
+        rusqlite::types::Value::Text(s) => Value::Text(s),
+        rusqlite::types::Value::Blob(b) => Value::Blob(b),
+    }
+}
+
+fn sql_err(e: rusqlite::Error) -> SqlError {
+    use rusqlite::ErrorCode;
+    if let rusqlite::Error::SqliteFailure(err, msg) = &e {
+        let detail = msg.clone().unwrap_or_else(|| e.to_string());
+        return match err.code {
+            ErrorCode::DatabaseBusy => SqlError::Busy,
+            ErrorCode::ConstraintViolation => SqlError::Constraint(detail),
+            _ => SqlError::Other(detail),
+        };
+    }
+    let msg = e.to_string();
+    if msg.contains("syntax") {
+        SqlError::Syntax(msg)
+    } else {
+        SqlError::Other(msg)
+    }
 }
 
 pub fn run<F: Frontend + 'static>(
     component_bytes: &[u8],
     path: String,
     view_size: (u16, u16),
+    db_path: Option<PathBuf>,
     frontend: F,
 ) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -178,7 +318,7 @@ pub fn run<F: Frontend + 'static>(
     let local = tokio::task::LocalSet::new();
     local.block_on(
         &rt,
-        run_async(component_bytes.to_vec(), path, view_size, frontend),
+        run_async(component_bytes.to_vec(), path, view_size, db_path, frontend),
     )
 }
 
@@ -186,6 +326,7 @@ async fn run_async<F: Frontend + 'static>(
     component_bytes: Vec<u8>,
     path: String,
     (view_w, view_h): (u16, u16),
+    db_path: Option<PathBuf>,
     frontend: F,
 ) -> Result<()> {
     let mut config = Config::new();
@@ -209,6 +350,9 @@ async fn run_async<F: Frontend + 'static>(
         bg_tx,
         http,
         timers: HashMap::new(),
+        sql_db_path: db_path,
+        sql_connections: HashMap::new(),
+        sql_next_conn_id: 1,
         table: ResourceTable::new(),
     };
     let mut store = Store::new(&engine, state);
@@ -219,6 +363,31 @@ async fn run_async<F: Frontend + 'static>(
 
     loop {
         tokio::select! {
+            biased;
+            msg = bg_rx.recv() => {
+                let Some(msg) = msg else { break; };
+                match msg {
+                    BgEvent::Fetch { req_id, status, body } => {
+                        let r = FetchResult { req_id, status, body };
+                        guest.call_on_event(&mut store, &guest_exports::Event::Fetch(r))?;
+                    }
+                    BgEvent::Timer { id } => {
+                        guest.call_on_event(&mut store, &guest_exports::Event::Timer(id))?;
+                    }
+                    BgEvent::SqlOpen { req_id, result } => {
+                        let ev = guest_exports::SqlOpenEvent { req_id, outcome: result };
+                        guest.call_on_event(&mut store, &guest_exports::Event::SqlOpen(ev))?;
+                    }
+                    BgEvent::SqlQuery { req_id, result } => {
+                        let ev = guest_exports::SqlQueryEvent { req_id, outcome: result };
+                        guest.call_on_event(&mut store, &guest_exports::Event::SqlQuery(ev))?;
+                    }
+                    BgEvent::SqlExec { req_id, result } => {
+                        let ev = guest_exports::SqlExecEvent { req_id, outcome: result };
+                        guest.call_on_event(&mut store, &guest_exports::Event::SqlExec(ev))?;
+                    }
+                }
+            }
             ev = store.data_mut().frontend.next_event() => {
                 let ev = match ev {
                     Some(e) => e,
@@ -241,18 +410,6 @@ async fn run_async<F: Frontend + 'static>(
                         )?;
                     }
                     UserEvent::Quit => break,
-                }
-            }
-            msg = bg_rx.recv() => {
-                let Some(msg) = msg else { break; };
-                match msg {
-                    BgEvent::Fetch { req_id, status, body } => {
-                        let r = FetchResult { req_id, status, body };
-                        guest.call_on_event(&mut store, &guest_exports::Event::Fetch(r))?;
-                    }
-                    BgEvent::Timer { id } => {
-                        guest.call_on_event(&mut store, &guest_exports::Event::Timer(id))?;
-                    }
                 }
             }
         }
