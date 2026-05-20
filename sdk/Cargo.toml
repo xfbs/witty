@@ -1,5 +1,5 @@
 [package]
-name = "wim-sdk"
+name = "witty-sdk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

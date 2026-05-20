@@ -4,9 +4,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use wim_sdk::ratatui::widgets::Paragraph;
-use wim_sdk::sql::Connection;
-use wim_sdk::{host, wim_main, Frame, Site, Value};
+use witty_sdk::ratatui::widgets::Paragraph;
+use witty_sdk::sql::Connection;
+use witty_sdk::{host, witty_main, Frame, Site, Value};
 
 struct SqliteSite {
     status: Rc<RefCell<String>>,
@@ -17,7 +17,7 @@ impl Site for SqliteSite {
         host::set_title("sqlite");
         let status = Rc::new(RefCell::new("starting".to_string()));
         let s2 = status.clone();
-        wim_sdk::spawn(async move {
+        witty_sdk::spawn(async move {
             let out = match round_trip().await {
                 Ok(body) => format!("ok: body={}", body),
                 Err(msg) => format!("err: {}", msg),
@@ -71,4 +71,4 @@ async fn round_trip() -> Result<String, String> {
     Ok(body)
 }
 
-wim_main!(SqliteSite);
+witty_main!(SqliteSite);

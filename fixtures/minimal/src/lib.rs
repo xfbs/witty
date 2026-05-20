@@ -1,8 +1,8 @@
 //! Minimal test fixture: renders the literal text "ready" at (0, 0).
 //! Tests assert that this text appears on screen after `init`.
 
-use wim_sdk::ratatui::widgets::Paragraph;
-use wim_sdk::{host, wim_main, Frame, Site};
+use witty_sdk::ratatui::widgets::Paragraph;
+use witty_sdk::{host, witty_main, Frame, Site};
 
 struct Minimal;
 
@@ -17,4 +17,4 @@ impl Site for Minimal {
     }
 }
 
-wim_main!(Minimal);
+witty_main!(Minimal);

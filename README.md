@@ -7,7 +7,7 @@ the origin, sandboxes it in wasmtime, and lets it render a TUI to your terminal
 brings its own renderer but is bounded by a small set of host capabilities:
 HTTP scoped to its origin, state via a per-origin SQLite database, timers,
 websockets.  The contract is one WIT file, so any language with wit-bindgen
-support can publish a wim site. It's the web's interaction model (typed URLs,
+support can publish a witty site. It's the web's interaction model (typed URLs,
 sandboxed code, capability APIs) at a fraction of the bytes, threat surface,
 and chrome.
 

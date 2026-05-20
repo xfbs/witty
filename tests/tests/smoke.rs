@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use wim_tests::{load_fixture, EngineRun};
+use witty_tests::{load_fixture, EngineRun};
 
 #[test]
 fn minimal_renders_ready() {

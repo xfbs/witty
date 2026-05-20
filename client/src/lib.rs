@@ -12,15 +12,15 @@ use wasmtime::{
 };
 
 wasmtime::component::bindgen!({
-    path: "../wim.wit",
-    world: "wim-site",
+    path: "../witty.wit",
+    world: "witty-site",
 });
 
-pub use exports::wim::abi::guest::{FetchResult, KeyEvent, MouseEvent};
-pub use wim::abi::host::{Cell, Header, Request, SqlError, SqlRow, Value};
+pub use exports::witty::abi::guest::{FetchResult, KeyEvent, MouseEvent};
+pub use witty::abi::host::{Cell, Header, Request, SqlError, SqlRow, Value};
 
-use exports::wim::abi::guest as guest_exports;
-use wim::abi::host as host_iface;
+use exports::witty::abi::guest as guest_exports;
+use witty::abi::host as host_iface;
 
 #[derive(Debug, Clone)]
 pub enum UserEvent {
@@ -337,7 +337,7 @@ async fn run_async<F: Frontend + 'static>(
 
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgEvent>();
     let http = reqwest::Client::builder()
-        .user_agent(concat!("wim/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("witty/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
     let mut linker: Linker<HostState<F>> = Linker::new(&engine);
@@ -356,8 +356,8 @@ async fn run_async<F: Frontend + 'static>(
         table: ResourceTable::new(),
     };
     let mut store = Store::new(&engine, state);
-    let bindings = WimSite::instantiate(&mut store, &component, &linker)?;
-    let guest = bindings.wim_abi_guest();
+    let bindings = WittySite::instantiate(&mut store, &component, &linker)?;
+    let guest = bindings.witty_abi_guest();
 
     guest.call_init(&mut store, view_w, view_h, &path)?;
 

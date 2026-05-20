@@ -2,11 +2,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use wim_sdk::ratatui::layout::{Alignment, Constraint, Direction, Layout};
-use wim_sdk::ratatui::style::{Color, Modifier, Style};
-use wim_sdk::ratatui::text::{Line, Span};
-use wim_sdk::ratatui::widgets::Paragraph;
-use wim_sdk::{host, wim_main, Frame, Site};
+use witty_sdk::ratatui::layout::{Alignment, Constraint, Direction, Layout};
+use witty_sdk::ratatui::style::{Color, Modifier, Style};
+use witty_sdk::ratatui::text::{Line, Span};
+use witty_sdk::ratatui::widgets::Paragraph;
+use witty_sdk::{host, witty_main, Frame, Site};
 
 struct Hello {
     path: String,
@@ -18,8 +18,8 @@ impl Site for Hello {
         host::set_title("hello");
         let ticks = Rc::new(Cell::new(0u32));
         let ticks2 = ticks.clone();
-        wim_sdk::spawn(async move {
-            let mut iv = wim_sdk::interval(Duration::from_millis(50));
+        witty_sdk::spawn(async move {
+            let mut iv = witty_sdk::interval(Duration::from_millis(50));
             loop {
                 iv.tick().await;
                 ticks2.set(ticks2.get().wrapping_add(1));
@@ -35,7 +35,7 @@ impl Site for Hello {
 
         let lines = vec![
             Line::from(Span::styled(
-                "Hello from wim",
+                "Hello from witty",
                 Style::default().add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
@@ -63,4 +63,4 @@ impl Site for Hello {
     }
 }
 
-wim_main!(Hello);
+witty_main!(Hello);

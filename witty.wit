@@ -1,4 +1,4 @@
-package wim:abi@0.1.0;
+package witty:abi@0.1.0;
 
 interface host {
   // ---- Chrome ----
@@ -93,7 +93,7 @@ interface guest {
   on-event: func(e: event);
 }
 
-world wim-site {
+world witty-site {
   import host;
   export guest;
 }

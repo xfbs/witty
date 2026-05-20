@@ -1,5 +1,5 @@
 [package]
-name = "wim-client"
+name = "witty-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

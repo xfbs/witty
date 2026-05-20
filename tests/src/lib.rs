@@ -1,4 +1,4 @@
-//! Helpers for headless integration tests of wim.
+//! Helpers for headless integration tests of witty.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -6,14 +6,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use wim_client::{Cell, Frontend, UserEvent};
+use witty_client::{Cell, Frontend, UserEvent};
 
 pub fn load_fixture(name: &str) -> Vec<u8> {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let path = PathBuf::from(manifest_dir)
         .parent()
         .expect("CARGO_MANIFEST_DIR has no parent")
-        .join("target/wim-fixtures")
+        .join("target/witty-fixtures")
         .join(format!("{}.wasm", name));
     std::fs::read(&path).unwrap_or_else(|e| {
         panic!(
@@ -118,9 +118,9 @@ impl EngineRun {
         let (frontend, handle) = RecordingFrontend::new();
         let h2 = handle.clone();
         let tmpdir = tempfile::tempdir().expect("create tempdir");
-        let db_path = tmpdir.path().join("wim.sqlite");
+        let db_path = tmpdir.path().join("witty.sqlite");
         let thread = std::thread::spawn(move || {
-            wim_client::run(&bytes, "/".into(), (80, 24), Some(db_path), frontend)
+            witty_client::run(&bytes, "/".into(), (80, 24), Some(db_path), frontend)
         });
         EngineRun {
             thread: Some(thread),

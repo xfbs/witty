@@ -1,5 +1,5 @@
 [package]
-name = "wim-tests"
+name = "witty-tests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-wim-client = { path = "../client" }
+witty-client = { path = "../client" }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 tempfile = { workspace = true }

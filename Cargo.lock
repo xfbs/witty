@@ -2218,67 +2218,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wim"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "crossterm",
- "futures-util",
- "wim-client",
-]
-
-[[package]]
-name = "wim-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "reqwest",
- "rusqlite",
- "tokio",
- "wasmtime",
-]
-
-[[package]]
-name = "wim-fixture-minimal"
-version = "0.1.0"
-dependencies = [
- "wim-sdk",
-]
-
-[[package]]
-name = "wim-fixture-sqlite"
-version = "0.1.0"
-dependencies = [
- "wim-sdk",
-]
-
-[[package]]
-name = "wim-hello"
-version = "0.1.0"
-dependencies = [
- "wim-sdk",
-]
-
-[[package]]
-name = "wim-sdk"
-version = "0.1.0"
-dependencies = [
- "ratatui",
- "wit-bindgen 0.36.0",
-]
-
-[[package]]
-name = "wim-tests"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "tempfile",
- "tokio",
- "wim-client",
-]
-
-[[package]]
 name = "winapi"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2543,6 +2482,67 @@ dependencies = [
  "serde_json",
  "unicode-xid",
  "wasmparser 0.220.1",
+]
+
+[[package]]
+name = "witty"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossterm",
+ "futures-util",
+ "witty-client",
+]
+
+[[package]]
+name = "witty-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "reqwest",
+ "rusqlite",
+ "tokio",
+ "wasmtime",
+]
+
+[[package]]
+name = "witty-fixture-minimal"
+version = "0.1.0"
+dependencies = [
+ "witty-sdk",
+]
+
+[[package]]
+name = "witty-fixture-sqlite"
+version = "0.1.0"
+dependencies = [
+ "witty-sdk",
+]
+
+[[package]]
+name = "witty-hello"
+version = "0.1.0"
+dependencies = [
+ "witty-sdk",
+]
+
+[[package]]
+name = "witty-sdk"
+version = "0.1.0"
+dependencies = [
+ "ratatui",
+ "wit-bindgen 0.36.0",
+]
+
+[[package]]
+name = "witty-tests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tokio",
+ "witty-client",
 ]
 
 [[package]]

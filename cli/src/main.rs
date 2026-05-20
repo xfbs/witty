@@ -10,12 +10,12 @@ use crossterm::{
     terminal::{self, ClearType},
 };
 use futures_util::StreamExt;
-use wim_client::{Cell, Frontend, UserEvent};
+use witty_client::{Cell, Frontend, UserEvent};
 
 fn main() -> Result<()> {
     let arg = std::env::args()
         .nth(1)
-        .context("usage: wim <path-to-component.wasm | domain>")?;
+        .context("usage: witty <path-to-component.wasm | domain>")?;
 
     let path = std::path::Path::new(&arg);
     if !path.exists() {
@@ -54,17 +54,17 @@ fn main() -> Result<()> {
         dirty_chrome: false,
     };
 
-    wim_client::run(&bytes, "/".to_string(), view_size, Some(db_path), frontend)
+    witty_client::run(&bytes, "/".to_string(), view_size, Some(db_path), frontend)
 }
 
 fn data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
-        return PathBuf::from(dir).join("wim");
+        return PathBuf::from(dir).join("witty");
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/share/wim");
+        return PathBuf::from(home).join(".local/share/witty");
     }
-    std::env::temp_dir().join("wim")
+    std::env::temp_dir().join("witty")
 }
 
 struct CrosstermFrontend {

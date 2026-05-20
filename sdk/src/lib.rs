@@ -1,4 +1,4 @@
-//! wim SDK — site authors build against this.
+//! witty SDK — site authors build against this.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -16,15 +16,15 @@ use ratatui::style::Color;
 use ratatui::Terminal;
 
 wit_bindgen::generate!({
-    path: "../wim.wit",
-    world: "wim-site",
+    path: "../witty.wit",
+    world: "witty-site",
     pub_export_macro: true,
-    default_bindings_module: "wim_sdk",
+    default_bindings_module: "witty_sdk",
 });
 
-pub use wim::abi::host;
-pub use wim::abi::host::{Header, Request, SqlError, SqlRow, Value};
-pub use exports::wim::abi::guest::{Event, FetchResult, KeyEvent, MouseEvent, SqlExecEvent, SqlOpenEvent, SqlQueryEvent};
+pub use witty::abi::host;
+pub use witty::abi::host::{Header, Request, SqlError, SqlRow, Value};
+pub use exports::witty::abi::guest::{Event, FetchResult, KeyEvent, MouseEvent, SqlExecEvent, SqlOpenEvent, SqlQueryEvent};
 
 // Convenient construction of `Value` from Rust primitives so users can write
 // `&[42.into(), "hi".into()]`.
@@ -46,16 +46,16 @@ pub trait Site: 'static + Sized {
     fn render(&mut self, frame: &mut Frame);
 }
 
-// ---------- ratatui Backend over wim host imports ----------
+// ---------- ratatui Backend over witty host imports ----------
 
-pub struct WimBackend {
+pub struct WittyBackend {
     width: u16,
     height: u16,
     cursor: Position,
     cursor_visible: bool,
 }
 
-impl WimBackend {
+impl WittyBackend {
     pub fn new(width: u16, height: u16) -> Self {
         Self {
             width,
@@ -93,7 +93,7 @@ fn encode_color(c: Color) -> u32 {
     }
 }
 
-impl Backend for WimBackend {
+impl Backend for WittyBackend {
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
     where
         I: Iterator<Item = (u16, u16, &'a RCell)>,
@@ -500,7 +500,7 @@ trait AppDyn {
 
 struct App<S: Site> {
     site: S,
-    terminal: Terminal<WimBackend>,
+    terminal: Terminal<WittyBackend>,
 }
 
 impl<S: Site> AppDyn for App<S> {
@@ -534,8 +534,8 @@ thread_local! {
 
 #[doc(hidden)]
 pub fn boot<S: Site>(width: u16, height: u16, path: String) {
-    let backend = WimBackend::new(width, height);
-    let terminal = Terminal::new(backend).expect("WimBackend never errors on init");
+    let backend = WittyBackend::new(width, height);
+    let terminal = Terminal::new(backend).expect("WittyBackend never errors on init");
     let site = S::new(width, height, path);
     // S::new may have spawned tasks — drive them to first await before we paint.
     drive_executor();
@@ -555,10 +555,10 @@ pub fn dispatch(e: Event) {
 
 /// Wire up a `Site` impl as the wasm module's entry point.
 #[macro_export]
-macro_rules! wim_main {
+macro_rules! witty_main {
     ($s:ty) => {
-        struct __WimEntry;
-        impl $crate::exports::wim::abi::guest::Guest for __WimEntry {
+        struct __WittyEntry;
+        impl $crate::exports::witty::abi::guest::Guest for __WittyEntry {
             fn init(width: u16, height: u16, path: ::std::string::String) {
                 $crate::boot::<$s>(width, height, path);
             }
@@ -566,6 +566,6 @@ macro_rules! wim_main {
                 $crate::dispatch(e);
             }
         }
-        $crate::export!(__WimEntry);
+        $crate::export!(__WittyEntry);
     };
 }
